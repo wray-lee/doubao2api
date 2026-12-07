@@ -3,8 +3,9 @@ package server
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -25,14 +26,18 @@ type APIKey struct {
 }
 
 var (
-	keyMu  sync.RWMutex
-	keysDB []APIKey
-	usageMu sync.Mutex
+	keyMu      sync.RWMutex
+	keysDB     []APIKey
+	keysFileMu sync.Mutex
+	usageMu    sync.Mutex
 )
 
 type ctxKeyType string
 
-const ctxKeyID ctxKeyType = "apikey_id"
+const (
+	ctxKeyID    ctxKeyType = "apikey_id"
+	ctxKeyScope ctxKeyType = "apikey_scope"
+)
 
 // keysPath 密钥文件路径。
 func (s *Server) keysPath() string {
@@ -58,20 +63,23 @@ func (s *Server) usagePath() string {
 	return filepath.Join(filepath.Dir(exe), "usage.jsonl")
 }
 
-// loadKeys 启动时加载密钥；文件不存在则用 config.api_keys 初始化一个默认密钥。
+// loadKeys 启动时加载密钥；仅当文件不存在时才用 config.api_keys 初始化默认密钥（空列表 [] 表示已全部删除，不复活旧密钥）。
 func (s *Server) loadKeys() {
 	raw, err := os.ReadFile(s.keysPath())
 	if err == nil {
 		var list []APIKey
-		if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
+		if json.Unmarshal(raw, &list) == nil {
 			keyMu.Lock()
 			keysDB = list
 			keyMu.Unlock()
 			logf("keys loaded=%d", len(list))
 			return
 		}
+	} else if !os.IsNotExist(err) {
+		logf("keys read_err=%v", err)
+		return
 	}
-	// 兜底：config.api_keys → 默认密钥
+	// 兜底：keys.json 不存在 → 用 config.api_keys 初始化默认密钥
 	keyMu.Lock()
 	keysDB = nil
 	for i, k := range s.cfg.APIKeys {
@@ -80,23 +88,33 @@ func (s *Server) loadKeys() {
 			Key: k, Created: time.Now().Unix(), Enabled: true,
 		})
 	}
+	seeded := len(keysDB)
 	keyMu.Unlock()
-	if len(keysDB) > 0 {
+	if seeded > 0 {
 		s.saveKeys()
-		logf("keys seeded from config=%d", len(keysDB))
+		logf("keys seeded from config=%d", seeded)
 	}
 }
 
-// saveKeys 原子落盘（先写临时文件再替换，避免写半截损坏 keys.json）。
+// saveKeys 串行化快照并原子落盘（先写唯一临时文件再替换，避免并发创建/删除竞态损坏或回滚 keys.json）。
 func (s *Server) saveKeys() {
+	keysFileMu.Lock()
+	defer keysFileMu.Unlock()
 	keyMu.RLock()
 	out, _ := json.MarshalIndent(keysDB, "", "  ")
 	keyMu.RUnlock()
 	dst := s.keysPath()
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o600); err == nil {
-		if os.Rename(tmp, dst) == nil {
-			return
+	dir := filepath.Dir(dst)
+	_ = os.MkdirAll(dir, 0o755)
+	if tf, err := os.CreateTemp(dir, ".keys-*.tmp"); err == nil {
+		tmp := tf.Name()
+		_ = tf.Chmod(0o600)
+		_, werr := tf.Write(out)
+		cerr := tf.Close()
+		if werr == nil && cerr == nil {
+			if os.Rename(tmp, dst) == nil {
+				return
+			}
 		}
 		_ = os.Remove(tmp)
 	}
@@ -120,9 +138,26 @@ func lookupKey(token string) (APIKey, bool) {
 	return APIKey{}, false
 }
 
-// apiKeyFrom 从请求上下文取当前密钥。
+// apiKeyFrom 从请求上下文取当前密钥管理 ID（用于用量统计与面板管理）。
 func apiKeyFrom(ctx context.Context) string {
 	if v, ok := ctx.Value(ctxKeyID).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// apiKeyScopeHash 返回认证密钥的完整 SHA-256 十六进制指纹，作为独立会话分区值（与管理 ID 解耦，避免重复 ID 碰撞）。
+func apiKeyScopeHash(rawKey string) string {
+	if rawKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(rawKey))
+	return hex.EncodeToString(sum[:])
+}
+
+// apiKeyScopeFrom 从请求上下文取当前认证密钥的独立会话分区值。
+func apiKeyScopeFrom(ctx context.Context) string {
+	if v, ok := ctx.Value(ctxKeyScope).(string); ok {
 		return v
 	}
 	return ""
@@ -170,11 +205,25 @@ func (s *Server) adminCreateKey(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(body.Name) == "" {
 		body.Name = "key-" + randomHex(3)
 	}
+	keyMu.Lock()
+	id := "k" + randomHex(4)
+	for {
+		dup := false
+		for _, ex := range keysDB {
+			if ex.ID == id {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			break
+		}
+		id = "k" + randomHex(4)
+	}
 	k := APIKey{
-		ID: "k" + randomHex(4), Name: body.Name,
+		ID: id, Name: body.Name,
 		Key: "sk-" + randomHex(16), Created: time.Now().Unix(), Enabled: true,
 	}
-	keyMu.Lock()
 	keysDB = append(keysDB, k)
 	keyMu.Unlock()
 	s.saveKeys()

@@ -17,31 +17,37 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------- 对外请求 ----------
 
 // Msg OpenAI 风格消息。
 type Msg struct {
-	Role       string          `json:"role"`
-	Content    json.RawMessage `json:"content"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Role       string           `json:"role"`
+	Name       string           `json:"name,omitempty"`
+	Content    json.RawMessage  `json:"content"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	ToolCalls  []OpenAIToolCall `json:"tool_calls,omitempty"`
 }
 
 // ChatRequest 客户端请求（只取本网关用得到的字段）。
 type ChatRequest struct {
 	Model       string          `json:"model"`
 	Messages    []Msg           `json:"messages"`
-	Stream      bool            `json:"stream"`
-	MaxTokens   int             `json:"max_tokens"`
-	Temperature *float64        `json:"temperature"`
+	Stream              bool            `json:"stream"`
+	MaxTokens           int             `json:"max_tokens"`
+	MaxCompletionTokens int             `json:"max_completion_tokens"`
+	Temperature         *float64        `json:"temperature"`
 	TopP        *float64        `json:"top_p"`
 	User        string          `json:"user"`
 	Metadata    map[string]any  `json:"metadata"`
 	StreamOpts  *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
-	ReasoningEffort string `json:"reasoning_effort"`
+	ReasoningEffort string          `json:"reasoning_effort"`
+	Tools           []OpenAITool    `json:"tools,omitempty"`
+	ToolChoice      json.RawMessage `json:"tool_choice,omitempty"`
 }
 
 // Text 提取 content 的纯文本。
@@ -85,56 +91,149 @@ type BuildOptions struct {
 	LocalDeviceID   string
 	WorkMode        bool
 
-	ConversationID string // 已有会话则带上
-	Flatten        bool   // 首轮把历史拼成一段
+	ConversationID  string          // 已有会话则带上
+	Flatten         bool            // 首轮把历史拼成一段
+	MaxHistoryRunes int             // 首轮/换号压平历史的最大字符预算（<=0 使用默认 DefaultMaxHistoryRunes）
+	Images          []UploadedImage // 已上传注册到豆包的图片附件
+	Tools           []ToolDef       // 客户端声明的工具/MCP 清单
+	ToolChoice      string          // auto / none / required / tool:<name>
 }
+
+const (
+	// DefaultMaxHistoryRunes 首轮或跨账号切换压平历史时的默认字符预算，避免超长首轮输入触发上游 OpenResty 502。
+	DefaultMaxHistoryRunes = 24000
+	// CompactRetryHistoryRunes 遭遇上游 502/504 降级重试时收紧的历史字符预算。
+	CompactRetryHistoryRunes = 10000
+)
 
 // BuildBody 构造 /chat/completion 的请求体。
 func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error) {
 	if len(req.Messages) == 0 {
 		return nil, fmt.Errorf("messages 不能为空")
 	}
-	// 最后一条 user 文本及其下标
-	lastUser := ""
-	lastUserIdx := -1
+	// 收集末尾最新一轮用户输入（兼容纯图片、以及多条并行 role=tool 返回）
+	lastTurnStart := len(req.Messages)
 	for i := len(req.Messages) - 1; i >= 0; i-- {
-		if req.Messages[i].Role == "user" {
-			lastUser = req.Messages[i].Text()
-			lastUserIdx = i
+		r := strings.ToLower(strings.TrimSpace(req.Messages[i].Role))
+		if r == "user" || r == "tool" {
+			lastTurnStart = i
+		} else {
 			break
 		}
 	}
-	if lastUser == "" {
+	// 若末尾不是 user/tool（例如某些兼容客户端），回退查找最后一条 user/tool
+	lastTurnEnd := len(req.Messages)
+	if lastTurnStart >= len(req.Messages) {
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			r := strings.ToLower(strings.TrimSpace(req.Messages[i].Role))
+			if r == "user" || r == "tool" {
+				lastTurnStart = i
+				lastTurnEnd = i + 1
+				break
+			}
+		}
+	}
+
+	formatMsgBody := func(m Msg) string {
+		var sb strings.Builder
+		if t := strings.TrimSpace(m.Text()); t != "" {
+			sb.WriteString(t)
+		}
+		for _, tc := range m.ToolCalls {
+			if sb.Len() > 0 {
+				sb.WriteString("\n")
+			}
+			args := strings.TrimSpace(tc.Function.Arguments)
+			if args == "" {
+				args = "{}"
+			}
+			sb.WriteString(ToolCallOpenTag + `{"name":`)
+			nb, _ := json.Marshal(tc.Function.Name)
+			sb.Write(nb)
+			sb.WriteString(`,"arguments":` + args + `}` + ToolCallCloseTag)
+		}
+		return sb.String()
+	}
+
+	hasAnyImg := len(o.Images) > 0
+	var lastTurnParts []string
+	if lastTurnStart < lastTurnEnd {
+		for i := lastTurnStart; i < lastTurnEnd; i++ {
+			m := req.Messages[i]
+			if m.HasImages() {
+				hasAnyImg = true
+			}
+			t := strings.TrimSpace(m.Text())
+			if strings.ToLower(strings.TrimSpace(m.Role)) == "tool" {
+				hdr := "[工具返回"
+				if m.Name != "" {
+					hdr += " name=" + m.Name
+				}
+				if m.ToolCallID != "" {
+					hdr += " id=" + m.ToolCallID
+				}
+				hdr += "]\n"
+				lastTurnParts = append(lastTurnParts, hdr+t)
+			} else if t != "" {
+				lastTurnParts = append(lastTurnParts, t)
+			}
+		}
+	}
+	lastUser := strings.Join(lastTurnParts, "\n\n")
+	if lastTurnStart >= lastTurnEnd || (lastUser == "" && !hasAnyImg) {
 		return nil, fmt.Errorf("缺少 user 消息")
+	}
+	if lastUser == "" && hasAnyImg {
+		lastUser = "请查看图片"
 	}
 
 	text := lastUser
 	if o.ConversationID == "" && o.Flatten {
-		// 首轮：把历史与 system 提示压成一段，避免丢上下文
-		var b strings.Builder
-		for i, m := range req.Messages {
-			if i == lastUserIdx {
-				continue
-			}
-			t := strings.TrimSpace(m.Text())
-			if t == "" {
-				continue
-			}
-			switch m.Role {
-			case "system", "developer":
-				b.WriteString("系统指令：")
-			case "user":
-				b.WriteString("用户：")
-			case "assistant":
-				b.WriteString("助手：")
-			default:
-				b.WriteString(m.Role + "：")
-			}
-			b.WriteString(t)
-			b.WriteString("\n")
+		// 首轮或换号：把历史与 system 提示压成一段，并做单条超长摘要与总预算控制，避免超长输入触发上游 502
+		maxHist := o.MaxHistoryRunes
+		if maxHist <= 0 {
+			maxHist = DefaultMaxHistoryRunes
 		}
-		if b.Len() > 0 {
-			text = b.String() + "用户：" + lastUser
+		if hist := flattenHistory(req.Messages, lastTurnStart, maxHist, formatMsgBody); hist != "" {
+			text = hist + "用户：" + lastUser
+		}
+	}
+
+	// 未启用本地 Agent 桥接时：
+	// - 携带客户端 tools/MCP 时注入通用工具调用协议（无论是否开启 WorkMode 均生效）；
+	// - 工作模式下未携带 tools 时注入纯文本 API 约束，防止模型误调豆包内置沙箱（block_type: 10019）。
+	hasClientTools := len(o.Tools) > 0 && o.ToolChoice != "none"
+	if !o.AgentTools && strings.TrimSpace(text) != "" {
+		if hasClientTools {
+			if o.ConversationID == "" {
+				text = BuildToolPrompt(o.Tools, o.ToolChoice) + text
+			}
+			var names []string
+			for _, td := range o.Tools {
+				if td.Name != "" {
+					names = append(names, td.Name)
+				}
+			}
+			toolHint := ""
+			if len(names) > 0 {
+				if len(names) > 12 {
+					names = append(names[:12], "...")
+				}
+				toolHint = "（可用外部工具：" + strings.Join(names, ", ") + "）"
+			}
+			reminder := "[重要执行约束] 严禁调用豆包自带的 bash/终端/文件/沙箱/skill 工具（那是豆包自己的隔离容器，不是用户的真实服务器或工作区）。如需执行命令或操作文件，必须且只能直接输出 " + ToolCallOpenTag + `{"name":"工具名","arguments":{...}}` + ToolCallCloseTag + " 调用外部工具" + toolHint + "；若无需调工具，请直接输出纯文本回答。"
+			if o.ToolChoice == "required" {
+				reminder = "[强制要求] 严禁调用豆包内置沙箱/文件工具；本轮必须至少调用一个外部工具" + toolHint + "，且只能使用 " + ToolCallOpenTag + `{"name":"工具名","arguments":{...}}` + ToolCallCloseTag + " 格式输出。"
+			} else if strings.HasPrefix(o.ToolChoice, "tool:") {
+				reminder = fmt.Sprintf("[强制要求] 严禁调用豆包内置沙箱/文件工具；本轮必须用 %s 调用外部工具 %q。", ToolCallOpenTag, strings.TrimPrefix(o.ToolChoice, "tool:"))
+			}
+			text = text + "\n\n" + reminder
+		} else if o.WorkMode {
+			if o.ConversationID == "" {
+				const noBuiltinToolGuard = "[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、技能文档（skill）、文件读写、终端命令或沙箱环境；请勿读取任何技能说明或创建外部文件，直接把完整回答与代码输出在当前回复正文中。\n\n"
+				text = noBuiltinToolGuard + text
+			}
+			text = text + "\n\n[重要执行约束] 严禁调用豆包内置沙箱、本地设备连接、技能文档或文件读写/交付工具，不要创建外部文件或后台等待，请直接把完整回答与代码输出在当前回复正文中。"
 		}
 	}
 
@@ -169,7 +268,7 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 		},
 		"messages": []any{map[string]any{
 			"local_message_id": msgID,
-			"content_block":    []any{block},
+			"content_block":    buildContentBlocks(block, o.Images),
 			"message_status":   0,
 		}},
 	}
@@ -204,7 +303,11 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 		"local_device_id":   o.LocalDeviceID,
 		"workspace":         o.Workspace,
 	}
-	initExt["agent_task_param"] = mustJSONString(taskParam)
+	// 仅当显式开启本地 Agent 桥接（o.AgentTools=true）时才下发 runtime_type=2 本地桌面任务参数；
+	// 否则普通 API 模式下下发 deferred-sandbox 会导致豆包误调内置工具时无限重试连接不存在的本地设备而卡死。
+	if o.AgentTools {
+		initExt["agent_task_param"] = mustJSONString(taskParam)
+	}
 	opt["conversation_init_ext"] = initExt
 
 	opt["model_config"] = map[string]any{
@@ -228,68 +331,14 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 	}
 
 	if o.WorkMode {
-		shared := []string{}
-		if o.Workspace != "" {
-			shared = append(shared, o.Workspace)
+		optExt := map[string]any{
+			"use_deep_think":                "10001",
+			"agent_mode":                    "1",
+			"is_finish":                     "1",
+			"conversation_init_option":      `{"need_ack_conversation":true}`,
+			"commerce_credit_config_enable": "0",
 		}
-		clientOpt := map[string]any{
-			"enable_sandbox":    o.EnableSandbox,
-			"os":                "Windows",
-			"shared_folder_path": shared,
-			"agent_workspace": map[string]any{
-				"agent_workspace":   o.Workspace,
-				"local_skill_paths": []string{},
-			},
-			"client_env_id":     uuid(),
-			"sandbox_id":        "deferred-sandbox-" + uuid(),
-			"workspace":         o.Workspace,
-			"sandbox_auth_type": 1,
-			"sandbox_env_id":    uuid(),
-		}
-		gtp := map[string]any{
-			"action":                   0,
-			"thread_local_message_id":  []string{msgID},
-			"client_option":            clientOpt,
-			"runtime_type":             2,
-			"agent_task_param":         taskParam,
-			"agent_task_param_change":  map[string]any{"runtime_changed": false, "device_changed": false, "sandbox_auth_type_changed": false},
-			"need_modify_conversation": false,
-			"task_input_json": mustJSONString(map[string]any{
-				"agents_md":       map[string]any{"files": []any{}, "state": 2},
-				"schema_version":  1,
-				"home_dir":        homeDir(o.Workspace),
-				"project_context": map[string]any{},
-				"localConnectors": []any{},
-			}),
-		}
-		opt["general_task_param"] = gtp
-		opt["ext"] = map[string]any{
-			"general_task_param":               mustJSONString(gtp),
-			"use_deep_think":                   "10001",
-			"agent_mode":                       "1",
-			"is_finish":                        "1",
-			"conversation_init_option":         `{"need_ack_conversation":true}`,
-			"commerce_credit_config_enable":    "0",
-		}
-		// 叠加：顶层 ext（实测字段值必须是字符串，否则上游报 710020202 common invalid param）
-		gtpTop := map[string]any{
-			"action":                 0,
-			"thread_local_message_id": []string{msgID},
-			"client_option":           clientOpt,
-			"runtime_type":            2,
-			"agent_task_param":        taskParam,
-			"server_do_compare":       true,
-			"task_input_json": mustJSONString(map[string]any{
-				"agents_md":       map[string]any{"files": []any{}, "state": 2},
-				"schema_version":  1,
-				"home_dir":        homeDir(o.Workspace),
-				"project_context": map[string]any{},
-				"pwsh_version":    "7.6.4",
-				"localConnectors": localConnectors(o.AgentTools),
-			}),
-		}
-		body["ext"] = map[string]any{
-			"general_task_param":            mustJSONString(gtpTop),
+		topExt := map[string]any{
 			"use_deep_think":                "10001",
 			"agent_mode":                    "1",
 			"collection_id":                 "",
@@ -301,6 +350,64 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 			}),
 			"sub_conv_firstmet_type": "1",
 		}
+		if o.AgentTools {
+			shared := []string{}
+			if o.Workspace != "" {
+				shared = append(shared, o.Workspace)
+			}
+			clientOpt := map[string]any{
+				"enable_sandbox":     o.EnableSandbox,
+				"os":                 "Windows",
+				"shared_folder_path": shared,
+				"agent_workspace": map[string]any{
+					"agent_workspace":   o.Workspace,
+					"local_skill_paths": []string{},
+				},
+				"client_env_id":     uuid(),
+				"sandbox_id":        "deferred-sandbox-" + uuid(),
+				"workspace":         o.Workspace,
+				"sandbox_auth_type": 1,
+				"sandbox_env_id":    uuid(),
+			}
+			gtp := map[string]any{
+				"action":                   0,
+				"thread_local_message_id":  []string{msgID},
+				"client_option":            clientOpt,
+				"runtime_type":             2,
+				"agent_task_param":         taskParam,
+				"agent_task_param_change":  map[string]any{"runtime_changed": false, "device_changed": false, "sandbox_auth_type_changed": false},
+				"need_modify_conversation": false,
+				"task_input_json": mustJSONString(map[string]any{
+					"agents_md":       map[string]any{"files": []any{}, "state": 2},
+					"schema_version":  1,
+					"home_dir":        homeDir(o.Workspace),
+					"project_context": map[string]any{},
+					"localConnectors": []any{},
+				}),
+			}
+			opt["general_task_param"] = gtp
+			optExt["general_task_param"] = mustJSONString(gtp)
+			// 叠加：顶层 ext（实测字段值必须是字符串，否则上游报 710020202 common invalid param）
+			gtpTop := map[string]any{
+				"action":                  0,
+				"thread_local_message_id": []string{msgID},
+				"client_option":           clientOpt,
+				"runtime_type":            2,
+				"agent_task_param":        taskParam,
+				"server_do_compare":       true,
+				"task_input_json": mustJSONString(map[string]any{
+					"agents_md":       map[string]any{"files": []any{}, "state": 2},
+					"schema_version":  1,
+					"home_dir":        homeDir(o.Workspace),
+					"project_context": map[string]any{},
+					"pwsh_version":    "7.6.4",
+					"localConnectors": localConnectors(o.AgentTools),
+				}),
+			}
+			topExt["general_task_param"] = mustJSONString(gtpTop)
+		}
+		opt["ext"] = optExt
+		body["ext"] = topExt
 	}
 
 	// 补齐真实客户端首轮会带的缺省字段（缺了不影响文本，但 agent 循环可能要求）
@@ -362,6 +469,20 @@ func Pump(r io.Reader, sink Sink) error {
 	var event string
 	var data []string
 	sawChunkDelta := false
+	lastReason := ""
+
+	emitReason := func(t string) {
+		t = strings.TrimSpace(t)
+		if t == "" || t == lastReason {
+			return
+		}
+		if lastReason != "" {
+			sink.OnReasoning("\n" + t)
+		} else {
+			sink.OnReasoning(t)
+		}
+		lastReason = t
+	}
 
 	dispatch := func() error {
 		if event == "" && len(data) == 0 {
@@ -396,6 +517,11 @@ func Pump(r io.Reader, sink Sink) error {
 									StreamingTitle string `json:"streaming_title"`
 									FinishTitle    string `json:"finish_title"`
 								} `json:"thinking_block"`
+								FileOperationBlock *struct {
+									Header *struct {
+										Summary string `json:"summary"`
+									} `json:"header"`
+								} `json:"file_operation_block"`
 							} `json:"content"`
 						} `json:"content_block"`
 					} `json:"patch_value"`
@@ -418,8 +544,12 @@ func Pump(r io.Reader, sink Sink) error {
 								t = b.Content.ThinkingBlock.FinishTitle
 							}
 							if t != "" {
-								sink.OnReasoning(t)
+								emitReason(t)
 							}
+						}
+					case 10019:
+						if b.Content.FileOperationBlock != nil && b.Content.FileOperationBlock.Header != nil && b.Content.FileOperationBlock.Header.Summary != "" {
+							emitReason("[" + b.Content.FileOperationBlock.Header.Summary + "]")
 						}
 					}
 				}
@@ -448,23 +578,10 @@ func Pump(r io.Reader, sink Sink) error {
 		return nil
 	}
 
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			if ferr := dispatch(); ferr != nil {
-				return ferr
-			}
-			if err == io.EOF {
-				return io.EOF
-			}
-			return err
-		}
+	processLine := func(line string) error {
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
-			if err := dispatch(); err != nil {
-				return err
-			}
-			continue
+			return dispatch()
 		}
 		switch {
 		case strings.HasPrefix(line, "event:"):
@@ -473,6 +590,28 @@ func Pump(r io.Reader, sink Sink) error {
 			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		case strings.HasPrefix(line, ":"):
 			// 注释帧
+		}
+		return nil
+	}
+
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			if err == io.EOF {
+				if line != "" {
+					if perr := processLine(line); perr != nil {
+						return perr
+					}
+				}
+				if ferr := dispatch(); ferr != nil {
+					return ferr
+				}
+				return io.EOF
+			}
+			return err
+		}
+		if perr := processLine(line); perr != nil {
+			return perr
 		}
 	}
 }
@@ -613,4 +752,139 @@ func localConnectors(enabled bool) []any {
 		"connectorId":  localConnectorID,
 		"mcpToolsList": tools,
 	}}
+}
+
+func buildContentBlocks(textBlock map[string]any, images []UploadedImage) []any {
+	if len(images) == 0 {
+		return []any{textBlock}
+	}
+	atts := make([]any, 0, len(images))
+	for _, img := range images {
+		atts = append(atts, img.Attachment())
+	}
+	attBlock := map[string]any{
+		"block_type":    10052,
+		"block_id":      uuid(),
+		"parent_id":     "",
+		"meta_info":     []any{},
+		"extra_info":    map[string]any{},
+		"append_fields": []any{},
+		"content": map[string]any{
+			"attachment_block": map[string]any{"attachments": atts},
+			"pc_event_block":   "",
+		},
+	}
+	return []any{attBlock, textBlock}
+}
+
+// clipHeadTail 对超长单条历史内容保留头尾摘要，避免单条旧工具输出或长代码撑爆首轮请求体。
+func clipHeadTail(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	rs := []rune(s)
+	if len(rs) <= maxRunes {
+		return s
+	}
+	if maxRunes < 80 {
+		return string(rs[:maxRunes]) + "..."
+	}
+	head := (maxRunes * 6) / 10
+	tail := maxRunes - head
+	omitted := len(rs) - head - tail
+	if omitted <= 0 {
+		return s
+	}
+	return string(rs[:head]) + fmt.Sprintf("\n...[已省略 %d 字符]...\n", omitted) + string(rs[len(rs)-tail:])
+}
+
+// flattenHistory 在首轮或跨号新建会话时压平历史消息：
+// 1. system/developer 提示完整保留；
+// 2. 历史中的超长 tool / assistant / user 内容按角色做头尾摘要；
+// 3. 当总历史超出 maxRunes 时，优先保留最近轮次并折叠更早消息。
+func flattenHistory(msgs []Msg, lastTurnStart, maxRunes int, formatMsgBody func(Msg) string) string {
+	if lastTurnStart <= 0 {
+		return ""
+	}
+	if maxRunes <= 0 {
+		maxRunes = DefaultMaxHistoryRunes
+	}
+	toolCap, asstCap, userCap := 2000, 3000, 4000
+	if maxRunes <= 12000 {
+		toolCap, asstCap, userCap = 1000, 1500, 2000
+	}
+
+	var sysLines []string
+	var turnLines []string
+	sysRunes := 0
+
+	for i := 0; i < lastTurnStart; i++ {
+		m := msgs[i]
+		t := formatMsgBody(m)
+		if t == "" {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		switch role {
+		case "system", "developer":
+			line := "系统指令：" + t + "\n"
+			sysLines = append(sysLines, line)
+			sysRunes += utf8.RuneCountInString(line)
+		case "user":
+			turnLines = append(turnLines, "用户："+clipHeadTail(t, userCap)+"\n")
+		case "assistant":
+			turnLines = append(turnLines, "助手："+clipHeadTail(t, asstCap)+"\n")
+		case "tool":
+			prefix := "工具返回"
+			if m.Name != "" {
+				prefix += "(" + m.Name + ")"
+			}
+			turnLines = append(turnLines, prefix+"："+clipHeadTail(t, toolCap)+"\n")
+		default:
+			turnLines = append(turnLines, m.Role+"："+clipHeadTail(t, userCap)+"\n")
+		}
+	}
+
+	if len(sysLines) == 0 && len(turnLines) == 0 {
+		return ""
+	}
+
+	turnBudget := maxRunes - sysRunes
+	if turnBudget < 2000 {
+		turnBudget = 2000
+	}
+
+	var keptRev []string
+	used := 0
+	for i := len(turnLines) - 1; i >= 0; i-- {
+		line := turnLines[i]
+		n := utf8.RuneCountInString(line)
+		if len(keptRev) == 0 {
+			if n > turnBudget {
+				line = clipHeadTail(strings.TrimSuffix(line, "\n"), turnBudget) + "\n"
+				n = utf8.RuneCountInString(line)
+			}
+			keptRev = append(keptRev, line)
+			used += n
+			continue
+		}
+		if used+n > turnBudget {
+			break
+		}
+		keptRev = append(keptRev, line)
+		used += n
+	}
+
+	dropped := len(turnLines) - len(keptRev)
+	var b strings.Builder
+	for _, s := range sysLines {
+		b.WriteString(s)
+	}
+	if dropped > 0 {
+		b.WriteString(fmt.Sprintf("[已省略更早的 %d 条历史消息]\n", dropped))
+	}
+	for i := len(keptRev) - 1; i >= 0; i-- {
+		b.WriteString(keptRev[i])
+	}
+	return b.String()
 }

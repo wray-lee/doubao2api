@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -67,8 +69,6 @@ type agentSession struct {
 var (
 	agentMu   sync.Mutex
 	agentSess = map[string]*agentSession{}
-	// convKey -> 本轮请求使用的 unique_key（同时充当 agent_id）
-	agentKeyByConv sync.Map
 )
 
 // agentBridgeEnabled 默认开启（按需求）：把工作模式的 cmd_call 桥接成 OpenAI tool_calls。
@@ -105,13 +105,32 @@ func agentPut(key string, s *agentSession) {
 	}
 }
 
+func agentDelete(key string) {
+	if key == "" {
+		return
+	}
+	agentMu.Lock()
+	delete(agentSess, key)
+	agentMu.Unlock()
+}
+
+// upstreamOrigin 返回上游接口域名根地址（默认 https://www.doubao.com，测试可随 ChatURL 指向本地 mock）。
+func (s *Server) upstreamOrigin() string {
+	if raw := strings.TrimSpace(s.cfg.Upstream.ChatURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+			return u.Scheme + "://" + u.Host
+		}
+	}
+	return "https://www.doubao.com"
+}
+
 // agentPost 向 tool_local 系列接口发请求（Cookie 鉴权，无签名）。
 func (s *Server) agentPost(ctx context.Context, acct config.Account, path string, payload any) ([]byte, error) {
 	buf, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	u := "https://www.doubao.com" + path +
+	u := s.upstreamOrigin() + path +
 		"?version_code=20800&language=zh&device_platform=web&os=windows&doubao_device_platform=desktop&aid=582478"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(buf))
 	if err != nil {
@@ -123,7 +142,7 @@ func (s *Server) agentPost(ctx context.Context, acct config.Account, path string
 	req.Header.Set("User-Agent", s.cfg.Upstream.UserAgent)
 	req.Header.Set("Referer", "https://www.doubao.com/")
 	req.Header.Set("Cookie", acct.Cookie)
-	resp, err := s.http.Do(req)
+	resp, err := s.httpClientFor(acct).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -393,13 +412,25 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 		}
 		calls, err := s.agentAck(ctx, acct, ids)
 		if err != nil {
+			if ctx.Err() != nil {
+				return pendingCall{}, false
+			}
 			errs++
 			logf("agent_ack_err base=%d n=%d err=%v", base, errs, err)
 			if errs >= 5 {
 				logf("agent_ack_giveup base=%d", base)
 				return pendingCall{}, false
 			}
-			time.Sleep(300 * time.Millisecond)
+			tm := time.NewTimer(300 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return pendingCall{}, false
+			case <-done:
+				tm.Stop()
+				return pendingCall{}, false
+			case <-tm.C:
+			}
 			continue
 		}
 		errs = 0
@@ -417,16 +448,42 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 			continue
 		}
 		logf("agent_ack_hit base=%d calls=%d", base, len(calls))
+		maxSeq := base
+		parsedSeq := false
 		for _, call := range calls {
+			if meta, ok := call["agent_meta"].(map[string]any); ok {
+				if mid, ok := meta["msg_id"].(string); ok {
+					if idx := strings.LastIndex(mid, ":"); idx >= 0 {
+						if n, err := strconv.Atoi(mid[idx+1:]); err == nil && n >= base {
+							if !parsedSeq || n > maxSeq {
+								maxSeq = n
+								parsedSeq = true
+							}
+						}
+					}
+				}
+			}
 			if p, stop := s.agentHandleCall(ctx, acct, sess, call); stop {
+				nextSeq := base + 1
+				if parsedSeq {
+					nextSeq = maxSeq + 1
+				}
 				sess.mu.Lock()
-				sess.NextSeq = base + window
+				if nextSeq > sess.NextSeq {
+					sess.NextSeq = nextSeq
+				}
 				sess.mu.Unlock()
 				return p, true
 			}
 		}
+		nextSeq := base + len(calls)
+		if parsedSeq && maxSeq+1 > nextSeq {
+			nextSeq = maxSeq + 1
+		}
 		sess.mu.Lock()
-		sess.NextSeq = base + window
+		if nextSeq > sess.NextSeq {
+			sess.NextSeq = nextSeq
+		}
 		sess.mu.Unlock()
 	}
 }
@@ -439,14 +496,20 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	defer cancelPoll()
 	logf("agent_enter conv=%s stream=%v", convKey, req.Stream)
 
 	sess := agentGet(convKey)
-	if sess == nil {
+	if sess == nil || sess.Account != acct.Name {
+		// 首次建会话或切号重试时新建隔离的 agentSession，避免把旧账号的 SandboxID / Pending / NextSeq 带到新账号
 		sess = &agentSession{Account: acct.Name}
 	}
 	sess.mu.Lock()
-	sess.AgentID = uk
+	if sess.AgentID != uk {
+		sess.AgentID = uk
+		sess.NextSeq = 0
+	}
 	if m := regexpSandbox.FindSubmatch(body); len(m) > 1 {
 		sess.SandboxID = string(m[1])
 	}
@@ -464,10 +527,61 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	if resp == nil {
 		return st, retry, errMsg
 	}
-	defer resp.Body.Close()
+	// 先 cancel() 再 Close()，确保提前退出时立即打断底层 HTTP/1.1 Read，避免 Close 阻塞
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
+
+	// 先启动工具队列轮询，再做带时限与可取消上下文的首包额度窥探：
+	// 若上游首步即下发内部工具或 IDE 工具并等待回填，轮询可立刻介入处理/取消预读，不阻塞在写头前。
+	var pending pendingCall
+	var pmu sync.Mutex
+	done := make(chan struct{})
+	pollDone := make(chan struct{})
+	var stopPollOnce sync.Once
+	stopPoll := func(cancelUpstream bool) {
+		stopPollOnce.Do(func() {
+			close(done)
+			cancelPoll()
+			if cancelUpstream {
+				cancel()
+			}
+		})
+		<-pollDone
+	}
+	go func() {
+		defer close(pollDone)
+		if uk == "" || acct.DeviceID == "" {
+			return
+		}
+		if p, ok := s.agentPoll(pollCtx, acct, sess, done); ok {
+			pmu.Lock()
+			pending = p
+			pmu.Unlock()
+			cancel() // 打断上游流与预读，交给客户端执行工具
+		}
+	}()
+
+	streamBody, quotaMsg := peekStreamForQuotaTimed(ctx, resp.Body, s.getAgentPeekTimeout())
+	if closer, ok := streamBody.(io.Closer); ok {
+		defer closer.Close()
+	}
+	if quotaMsg != "" && s.applyQuotaDecision(ctx, acct, convKey, quotaMsg) {
+		stopPoll(true)
+		return http.StatusTooManyRequests, true, fmt.Sprintf("账号 %s 额度已用完（%s）", acct.Name, truncate(quotaMsg, 80))
+	}
+	if r.Context().Err() != nil {
+		stopPoll(true)
+		logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(opt.started).Round(time.Millisecond))
+		return 0, false, ""
+	}
 
 	hdr := w.Header()
 	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
+	if acct.Name != "" {
+		hdr.Set("X-Doubao-Account", acct.Name)
+	}
 	hdr.Set("Cache-Control", "no-cache")
 	hdr.Set("Connection", "keep-alive")
 	hdr.Set("X-Accel-Buffering", "no")
@@ -478,28 +592,15 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	created := opt.started.Unix()
 	model := opt.displayModel
 
-	// 轮询工具队列
-	var pending pendingCall
-	var pmu sync.Mutex
-	done := make(chan struct{})
-	pollDone := make(chan struct{})
-	go func() {
-		defer close(pollDone)
-		if uk == "" || acct.DeviceID == "" {
-			return
-		}
-		if p, ok := s.agentPoll(ctx, acct, sess, done); ok {
-			pmu.Lock()
-			pending = p
-			pmu.Unlock()
-			cancel() // 打断上游流，交给客户端执行工具
-		}
-	}()
+	stopSink := make(chan struct{})
+	defer close(stopSink)
 
-	sk := &sink{ch: make(chan ev, 64)}
+	sk := &sink{ch: make(chan ev, 64), done: stopSink}
+	var pumpErr error
 	go func() {
 		defer close(sk.ch)
-		if err := doubao.Pump(resp.Body, sk); err != nil && err != io.EOF {
+		if err := doubao.Pump(streamBody, sk); err != nil && err != io.EOF {
+			pumpErr = err
 			if ctx.Err() == nil {
 				logf("agent_pump_err conv=%s err=%v", convKey, err)
 			}
@@ -511,9 +612,29 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	defer ticker.Stop()
 
 	wrote := false
+	sawRawText := false
+	sawFinish := false
 	thinkOpened := false
+	maxRunes := maxRunesForTokens(opt.maxTokens)
+	usedRunes := 0
+	hitMaxTokens := false
 	convID := ""
 	sectionID := ""
+	var emittedText, emittedReason strings.Builder
+
+	applyBudget := func(chunk string) (string, bool) {
+		if maxRunes <= 0 {
+			usedRunes += utf8.RuneCountInString(chunk)
+			return chunk, false
+		}
+		rem := maxRunes - usedRunes
+		if rem <= 0 {
+			return "", true
+		}
+		part, used, cut := takeRunes(chunk, rem)
+		usedRunes += used
+		return part, cut
+	}
 
 	closeThink := func() {
 		if thinkOpened {
@@ -523,17 +644,15 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	}
 	writeOpenAIChunk(w, fl, id, created, model, map[string]any{"role": "assistant", "content": ""}, nil, nil)
 
-	for {
+	for !hitMaxTokens {
 		select {
 		case <-r.Context().Done():
-			close(done)
-			<-pollDone
+			stopPoll(true)
 			logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(opt.started).Round(time.Millisecond))
 			return 0, false, ""
 		case <-ticker.C:
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
-				close(done)
-				<-pollDone
+				stopPoll(true)
 				return 0, false, ""
 			}
 			if fl != nil {
@@ -545,18 +664,35 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 			}
 			switch e.kind {
 			case evText:
-				closeThink()
-				wrote = true
-				writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.text}, nil, nil)
+				if e.text != "" {
+					sawRawText = true
+				}
+				part, cut := applyBudget(e.text)
+				if part != "" {
+					closeThink()
+					wrote = true
+					emittedText.WriteString(part)
+					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": part}, nil, nil)
+				}
+				if cut {
+					hitMaxTokens = true
+				}
 			case evReason:
-				if opt.thinkTag {
-					if !thinkOpened {
-						thinkOpened = true
-						writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "<think>\n"}, nil, nil)
+				part, cut := applyBudget(e.text)
+				if part != "" {
+					emittedReason.WriteString(part)
+					if opt.thinkTag {
+						if !thinkOpened {
+							thinkOpened = true
+							writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "<think>\n"}, nil, nil)
+						}
+						writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": part}, nil, nil)
+					} else {
+						writeOpenAIChunk(w, fl, id, created, model, map[string]any{"reasoning_content": part}, nil, nil)
 					}
-					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.text}, nil, nil)
-				} else {
-					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"reasoning_content": e.text}, nil, nil)
+				}
+				if cut {
+					hitMaxTokens = true
 				}
 			case evConv:
 				if e.conv != "" {
@@ -567,31 +703,78 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 					sess.mu.Unlock()
 				}
 			case evFinish:
-				if e.brief != "" && !wrote && sk.final.Len() == 0 {
-					closeThink()
-					wrote = true
-					sk.final.WriteString(e.brief)
-					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.brief}, nil, nil)
+				sawFinish = true
+				if e.brief != "" && !wrote && !sawRawText {
+					part, cut := applyBudget(e.brief)
+					if part != "" {
+						closeThink()
+						wrote = true
+						emittedText.WriteString(part)
+						writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": part}, nil, nil)
+					}
+					if cut {
+						hitMaxTokens = true
+					}
 				}
 			}
 		}
 	}
 
 finish:
-	close(done)
-	<-pollDone
-	closeThink()
-
-	if convID != "" {
-		s.setConv(convKey, convID, sectionID, acct.Name)
+	if r.Context().Err() != nil {
+		stopPoll(true)
+		logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(opt.started).Round(time.Millisecond))
+		return 0, false, ""
 	}
+	stopPoll(hitMaxTokens)
+	closeThink()
 
 	pmu.Lock()
 	pc := pending
 	pmu.Unlock()
 
-	chars := utf8.RuneCountInString(sk.final.String())
-	if pc.ToolCallID != "" {
+	// 上游流异常中断或未收到 SSE_REPLY_END 即关闭（且并非主动截断 max_tokens 或因捕获 IDE 工具调用主动中断）：
+	// 在流内发送 OpenAI error 帧并终止，不伪造 finish_reason="stop" 或 data: [DONE]。
+	if !hitMaxTokens && pc.ToolCallID == "" && (pumpErr != nil || !sawFinish) {
+		errMsg := "上游流未收到结束事件即关闭 (unexpected EOF)"
+		if pumpErr != nil {
+			errMsg = "上游流式传输中断: " + pumpErr.Error()
+		} else {
+			logf("pump_eof_without_finish acct=%s proto=openai_agent stream=true", acct.Name)
+		}
+		errChunk, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"message": errMsg, "type": "api_error", "code": "upstream_stream_error"},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", errChunk)
+		if fl != nil {
+			fl.Flush()
+		}
+		chars := utf8.RuneCountInString(emittedText.String())
+		latMs := int(time.Since(opt.started) / time.Millisecond)
+		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusBadGateway, latMs)
+		s.recordRequestLog(RequestLog{Model: model, Account: accountLogFor(r.Context(), acct.Name), Status: http.StatusBadGateway, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path, Error: errMsg})
+		return http.StatusBadGateway, false, errMsg
+	}
+
+	if convID != "" {
+		s.setConv(convKey, convID, sectionID, acct.Name)
+	}
+	fullText := emittedText.String()
+	reasonStr := emittedReason.String()
+	chars := utf8.RuneCountInString(fullText)
+
+	pcArgs := ""
+	if pc.ToolCallID != "" && !hitMaxTokens {
+		pcArgs = pc.Arguments()
+		if maxRunes > 0 {
+			cost := utf8.RuneCountInString(pc.Name) + utf8.RuneCountInString(pcArgs)
+			if usedRunes+cost > maxRunes {
+				hitMaxTokens = true
+			}
+		}
+	}
+
+	if pc.ToolCallID != "" && !hitMaxTokens {
 		sess.mu.Lock()
 		sess.Pending = append(sess.Pending, pc)
 		sess.mu.Unlock()
@@ -599,13 +782,13 @@ finish:
 		writeOpenAIChunk(w, fl, id, created, model, map[string]any{
 			"tool_calls": []any{map[string]any{
 				"index": 0, "id": pc.ToolCallID, "type": "function",
-				"function": map[string]any{"name": pc.Name, "arguments": pc.Arguments()},
+				"function": map[string]any{"name": pc.Name, "arguments": pcArgs},
 			}},
 		}, nil, nil)
 		fin := "tool_calls"
 		writeOpenAIChunk(w, fl, id, created, model, map[string]any{}, &fin, nil)
 		if opt.includeUsage {
-			compTok := estimateTokens(sk.final.String() + sk.reason.String())
+			compTok := estimateTokens(fullText + reasonStr + pc.Name + pcArgs)
 			writeOpenAIChunk(w, fl, id, created, model, nil, nil, map[string]any{
 				"prompt_tokens":     opt.promptTokens,
 				"completion_tokens": compTok,
@@ -617,17 +800,32 @@ finish:
 			fl.Flush()
 		}
 		logf("agent_tool_call name=%s id=%s conv=%s", pc.Name, pc.ToolCallID, convKey)
-		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
+		latMs := int(time.Since(opt.started) / time.Millisecond)
+		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, latMs)
+		s.recordRequestLog(RequestLog{Model: model, Account: accountLogFor(r.Context(), acct.Name), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 		return http.StatusOK, false, ""
 	}
 
-	if !wrote && sk.final.Len() == 0 {
+	if !wrote && fullText == "" && reasonStr == "" && !hitMaxTokens {
 		writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "(空响应)"}, nil, nil)
 	}
 	fin := "stop"
+	if hitMaxTokens {
+		fin = "length"
+	}
 	writeOpenAIChunk(w, fl, id, created, model, map[string]any{}, &fin, nil)
 	if opt.includeUsage {
-		compTok := estimateTokens(sk.final.String() + sk.reason.String())
+		compTok := estimateTokens(fullText + reasonStr)
+		if hitMaxTokens && opt.maxTokens > 0 {
+			if pc.ToolCallID != "" {
+				if att := estimateTokens(fullText + reasonStr + pc.Name + pcArgs); att > compTok {
+					compTok = att
+				}
+			}
+			if compTok > opt.maxTokens {
+				compTok = opt.maxTokens
+			}
+		}
 		writeOpenAIChunk(w, fl, id, created, model, nil, nil, map[string]any{
 			"prompt_tokens":     opt.promptTokens,
 			"completion_tokens": compTok,
@@ -638,8 +836,20 @@ finish:
 	if fl != nil {
 		fl.Flush()
 	}
-	logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct.Name, model, time.Since(opt.started).Round(time.Millisecond), chars)
-	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
+	if chars == 0 && reasonStr == "" && !hitMaxTokens {
+		s.deleteConv(convKey)
+	}
+	postQuota := false
+	if !opt.skipPostQuota && (quotaMsg == "" || strings.TrimSpace(fullText) != quotaMsg) {
+		postQuota = s.checkPostStreamQuota(r.Context(), acct.Name, convKey, fullText, reasonStr)
+	}
+	logf("ok acct=%s model=%s stream=true finish=%s latency=%s chars=%d", acct.Name, model, fin, time.Since(opt.started).Round(time.Millisecond), chars)
+	latMs := int(time.Since(opt.started) / time.Millisecond)
+	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, latMs)
+	s.recordRequestLog(RequestLog{Model: model, Account: accountLogFor(r.Context(), acct.Name), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	if postQuota {
+		return 0, false, ""
+	}
 	return http.StatusOK, false, ""
 }
 
