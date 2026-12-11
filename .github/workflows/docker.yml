@@ -57,18 +57,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 生成网关镜像标签与 OCI 元数据
+      - name: 计算提交标签
+        id: ref
+        run: echo "sha_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: 生成网关提交镜像标签与 OCI 元数据
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.ref.outputs.sha_tag }}
 
       - name: 构建 linux/amd64 网关镜像用于启动冒烟
         uses: docker/build-push-action@v6
@@ -123,7 +122,7 @@ jobs:
           print("自动初始化配置校验通过：api_keys 为空列表")
           PY
 
-      - name: 构建并推送网关多架构镜像 (amd64 / arm64)
+      - name: 构建并推送网关提交镜像 (amd64 / arm64)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -154,18 +153,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 生成面板镜像标签与 OCI 元数据
+      - name: 计算提交标签
+        id: ref
+        run: echo "sha_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: 生成面板提交镜像标签与 OCI 元数据
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}-panel
           tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.ref.outputs.sha_tag }}
 
       - name: 构建 linux/amd64 面板镜像用于启动冒烟
         uses: docker/build-push-action@v6
@@ -215,7 +213,7 @@ jobs:
             exit 1
           fi
 
-      - name: 构建并推送面板多架构镜像 (amd64 / arm64)
+      - name: 构建并推送面板提交镜像 (amd64 / arm64)
         uses: docker/build-push-action@v6
         with:
           context: ./manager
@@ -225,3 +223,115 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=panel
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=panel' || '' }}
+
+  publish:
+    name: Compose 联调校验并统一发布标签
+    needs: [gateway, panel]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 配置 Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 计算基础镜像坐标
+        id: ref
+        run: |
+          echo "repo=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: 生成网关发布标签
+        id: gw_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: 生成面板发布标签
+        id: panel_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}-panel
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: 空数据目录 Compose 联合冒烟验证
+        env:
+          DOUBAO2API_IMAGE: ghcr.io/${{ steps.ref.outputs.repo }}:${{ steps.ref.outputs.sha_tag }}
+          DOUBAO2API_PANEL_IMAGE: ghcr.io/${{ steps.ref.outputs.repo }}-panel:${{ steps.ref.outputs.sha_tag }}
+          DOUBAO2API_ADMIN_TOKEN: ci-compose-admin-token
+          PANEL_AUTH: admin:ci-compose-pass
+        run: |
+          WORK_DIR="$(mktemp -d)"
+          cp docker-compose.yml "$WORK_DIR/docker-compose.yml"
+          mkdir -p "$WORK_DIR/data"
+          trap 'docker compose -f "$WORK_DIR/docker-compose.yml" down -v >/dev/null 2>&1 || true; sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR" 2>/dev/null || true' EXIT
+
+          docker compose -f "$WORK_DIR/docker-compose.yml" pull
+          docker compose -f "$WORK_DIR/docker-compose.yml" up -d
+
+          for port in 8850 8860; do
+            ok=0
+            for i in $(seq 1 30); do
+              if curl -fsS -m 2 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$ok" != "1" ]; then
+              docker compose -f "$WORK_DIR/docker-compose.yml" logs || true
+              echo "Compose 服务端口 $port 未能在 30 秒内就绪"
+              exit 1
+            fi
+          done
+
+          # 验证面板登录并与网关连通
+          COOKIE_JAR="$(mktemp)"
+          trap 'rm -f "$COOKIE_JAR"; docker compose -f "$WORK_DIR/docker-compose.yml" down -v >/dev/null 2>&1 || true; sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR" 2>/dev/null || true' EXIT
+          curl -fsS -c "$COOKIE_JAR" -X POST -d "username=admin&password=ci-compose-pass" http://127.0.0.1:8860/login >/dev/null
+          curl -fsS -b "$COOKIE_JAR" http://127.0.0.1:8860/api/overview >/tmp/compose-overview.json
+          cat /tmp/compose-overview.json
+          python3 - "$WORK_DIR/data/config.json" <<'PY'
+          import json, sys
+          cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert cfg.get("api_keys") == [], f"expected empty api_keys, got {cfg.get('api_keys')!r}"
+          print("Compose 空数据目录联调验证通过")
+          PY
+
+      - name: 统一推广网关与面板标签
+        env:
+          GW_SRC: ghcr.io/${{ steps.ref.outputs.repo }}:${{ steps.ref.outputs.sha_tag }}
+          GW_TAGS: ${{ steps.gw_meta.outputs.tags }}
+          PANEL_SRC: ghcr.io/${{ steps.ref.outputs.repo }}-panel:${{ steps.ref.outputs.sha_tag }}
+          PANEL_TAGS: ${{ steps.panel_meta.outputs.tags }}
+        run: |
+          promote() {
+            local src="$1"
+            local tags_list="$2"
+            local args=()
+            while IFS= read -r tag; do
+              [ -n "$tag" ] && args+=(-t "$tag")
+            done <<< "$tags_list"
+            if [ "${#args[@]}" -gt 0 ]; then
+              docker buildx imagetools create "${args[@]}" "$src"
+            fi
+          }
+
+          promote "$GW_SRC" "$GW_TAGS"
+          promote "$PANEL_SRC" "$PANEL_TAGS"
