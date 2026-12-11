@@ -1,7 +1,7 @@
 services:
   gateway:
     # 默认拉取 GitHub Packages (GHCR) 预编译多架构镜像（linux/amd64、linux/arm64）；如需本地源码构建请使用 docker-compose.build.yml
-    image: ${DOUBAO2API_IMAGE:-ghcr.io/yyydsz/doubao2api:latest}
+    image: ${DOUBAO2API_IMAGE:-ghcr.io/wray-lee/doubao2api:latest}
     container_name: doubao2api-gateway
     restart: unless-stopped
     ports:
@@ -25,7 +25,7 @@ services:
 
   panel:
     # 默认拉取 GitHub Packages (GHCR) 预编译多架构镜像（linux/amd64、linux/arm64）；如需本地源码构建请使用 docker-compose.build.yml
-    image: ${DOUBAO2API_PANEL_IMAGE:-ghcr.io/yyydsz/doubao2api-panel:latest}
+    image: ${DOUBAO2API_PANEL_IMAGE:-ghcr.io/wray-lee/doubao2api-panel:latest}
     container_name: doubao2api-panel
     restart: unless-stopped
     depends_on:
