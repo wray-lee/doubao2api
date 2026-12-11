@@ -205,7 +205,11 @@ docker compose -f docker-compose.build.yml up -d --build
 启动后请先打开管理面板（`http://127.0.0.1:8860`）在「**密钥与用量**」页生成业务密钥，再调用 `/v1/*` 接口（如手动复制 `config.example.json`，也请先清空或替换其中的示例 `api_keys`）。
 
 > [!TIP]
-> 仓库已配置 GitHub Actions 自动构建并发布网关多架构镜像（`linux/amd64`、`linux/arm64`）至 GitHub Packages（`ghcr.io/yyydsz/doubao2api:latest`）：推送 `main` 分支或 `v` 开头的版本标签（如 `v0.1.0`）时会自动触发构建与推送，也可直接运行 `docker pull ghcr.io/yyydsz/doubao2api:latest` 拉取预编译镜像。
+> 仓库已配置 GitHub Actions 自动构建并发布多架构镜像（`linux/amd64`、`linux/arm64`）至 GitHub Packages：
+> - 网关镜像：`ghcr.io/yyydsz/doubao2api:latest`（可通过 `DOUBAO2API_IMAGE` 覆盖）
+> - 面板镜像：`ghcr.io/yyydsz/doubao2api-panel:latest`（可通过 `DOUBAO2API_PANEL_IMAGE` 覆盖）
+>
+> 推送 `main` 分支或 `v` 开头的版本标签（如 `v0.1.0`）时会自动触发构建与推送；使用默认 `docker-compose.yml` 时无需克隆源码即可直接拉取镜像启动。
 
 > [!IMPORTANT]
 > 如需将网关监听暴露到宿主机非回环网卡，请先在面板创建业务密钥后再设置 `GATEWAY_BIND=0.0.0.0`（管理面板建议保持 `127.0.0.1` 并通过 SSH 隧道或反向代理访问）。
@@ -534,6 +538,7 @@ doubao2api/
 │   ├── pool/                               # 号池调度（粘性 / 冷却 / 停用 / 在途均衡 / 大请求预算）
 │   └── server/                             # HTTP 层：OpenAI / Anthropic 转换、管理接口、Agent 桥接、MCP Server
 ├── manager/
+│   ├── Dockerfile                          # 管理面板镜像构建文件（FastAPI + Uvicorn）
 │   ├── app/                                # FastAPI 管理面板后端（core.py / main.py）与单页前端（web/index.html）
 │   └── app.py                              # 零依赖标准库简易版面板
 ├── scripts/
