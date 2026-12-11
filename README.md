@@ -29,7 +29,7 @@
 - **多轮会话复用**：自动从 `SSE_ACK` 提取 `conversation_id` / `section_id` 维持上下文，首轮支持压平历史消息。
 - **智能号池调度**：Cookie 账号池、会话粘性（Sticky TTL）、限流/过载自动冷却、鉴权失败自动停用、大请求滑动窗口预算，重启自动加载 `accounts.json`。
 - **多密钥分发与统计**：`/v1/*` 强制校验 API Key（支持 `Authorization: Bearer` / `x-api-key`），按密钥统计 7 日与当日估算用量。
-- **跨域与容器化**：`/v1/*` 默认支持 CORS 预检（可配 `cors.allow_origins`），内置多阶段 `Dockerfile`、`docker-compose.yml` 与 Windows x64 预编译包发布。
+- **跨域与容器化**：`/v1/*` 默认支持 CORS 预检（可配 `cors.allow_origins`），内置多阶段 `Dockerfile`、`docker-compose.yml`（GHCR 预编译镜像）/ `docker-compose.build.yml`（本地构建）与 Windows x64 预编译包发布。
 - **每日自动签到 & 额度查询**：定时调用豆包签到接口领额度并落盘，实时汇总账号剩余额度；上游静默超阈值自动下发 SSE `: ping` 心跳保活。
 - **内置 MCP Server**：暴露 `/mcp`（Streamable HTTP / JSON-RPC 2.0），默认仅限回环访问，支持 `mcp.token` / `DOUBAO2API_MCP_TOKEN` 鉴权；`Read`/`Write`/`List` 会检查传入路径是否超出 `work_mode.workspace`（不解析符号链接），`Bash` 具备执行超时控制。
 
@@ -192,10 +192,20 @@ GW_BASE=http://127.0.0.1:8850 PANEL_AUTH=admin:yourpass \
 mkdir -p data
 export DOUBAO2API_ADMIN_TOKEN="$(openssl rand -hex 24)"
 export PANEL_AUTH="admin:your-strong-password"
-docker compose up -d --build
+# 默认使用 GHCR 多架构预编译镜像（linux/amd64、linux/arm64）；可通过 DOUBAO2API_IMAGE 指定版本标签
+docker compose up -d
+```
+
+如需从本地源码现场构建镜像，可使用 `docker-compose.build.yml`：
+
+```bash
+docker compose -f docker-compose.build.yml up -d --build
 ```
 
 启动后请先打开管理面板（`http://127.0.0.1:8860`）在「**密钥与用量**」页生成业务密钥，再调用 `/v1/*` 接口（如手动复制 `config.example.json`，也请先清空或替换其中的示例 `api_keys`）。
+
+> [!TIP]
+> 仓库已配置 GitHub Actions 自动构建并发布网关多架构镜像（`linux/amd64`、`linux/arm64`）至 GitHub Packages（`ghcr.io/yyydsz/doubao2api:latest`）：推送 `main` 分支或 `v` 开头的版本标签（如 `v0.1.0`）时会自动触发构建与推送，也可直接运行 `docker pull ghcr.io/yyydsz/doubao2api:latest` 拉取预编译镜像。
 
 > [!IMPORTANT]
 > 如需将网关监听暴露到宿主机非回环网卡，请先在面板创建业务密钥后再设置 `GATEWAY_BIND=0.0.0.0`（管理面板建议保持 `127.0.0.1` 并通过 SSH 隧道或反向代理访问）。
@@ -532,9 +542,11 @@ doubao2api/
 │   └── AGENT-PROTOCOL.md                   # 豆包客户端 Agent（tool_local）与 MCP Connector 协议抓包实证
 ├── .github/workflows/
 │   ├── ci.yml                              # GitHub Actions CI（go vet / build / test / 配置校验 / 冒烟测试）
+│   ├── docker.yml                          # Docker 多架构镜像（amd64/arm64）构建与 GHCR 自动发布
 │   └── release-windows.yml                 # Windows x64 预编译包构建与 Release 发布
 ├── Dockerfile                              # 多阶段构建镜像（自动初始化空 api_keys 默认配置）
-├── docker-compose.yml                      # 网关 + 面板 Compose 编排（强制凭据、默认仅绑定回环）
+├── docker-compose.yml                      # 网关 + 面板 Compose 编排（默认使用 GHCR 预编译多架构镜像）
+├── docker-compose.build.yml                # 网关 + 面板 Compose 编排（本地源码构建版本）
 └── config.example.json                     # 示例配置文件
 ```
 

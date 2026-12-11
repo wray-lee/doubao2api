@@ -1,0 +1,132 @@
+name: Docker 镜像构建与发布
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  pull_request:
+    paths:
+      - '.github/workflows/docker.yml'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker-compose.yml'
+      - 'docker-compose.build.yml'
+      - 'cmd/server/**'
+      - 'internal/**'
+      - 'go.mod'
+      - 'config.example.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docker:
+    name: 构建 Docker 镜像 (amd64 / arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验 Compose 编排文件
+        env:
+          DOUBAO2API_ADMIN_TOKEN: ci-dummy-admin-token
+          PANEL_AUTH: ci:dummy-panel-auth
+        run: |
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.build.yml config -q
+
+      - name: 配置 QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: 配置 Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 生成镜像标签与 OCI 元数据
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: 构建 linux/amd64 镜像用于启动冒烟
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: doubao2api:smoke
+          cache-from: type=gha
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
+
+      - name: 容器启动与 /healthz 冒烟验证
+        run: |
+          DATA_DIR="$(mktemp -d)"
+          trap 'docker rm -f doubao2api-smoke >/dev/null 2>&1 || true; rm -rf "$DATA_DIR" 2>/dev/null || true' EXIT
+          docker run -d --name doubao2api-smoke \
+            -p 18850:8850 \
+            -v "$DATA_DIR:/data" \
+            doubao2api:smoke
+
+          ok=0
+          for i in $(seq 1 25); do
+            if curl -fsS -m 2 http://127.0.0.1:18850/healthz >/tmp/docker-health.json 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+
+          echo "--- healthz ---"
+          cat /tmp/docker-health.json 2>/dev/null || true
+          echo "--- container logs ---"
+          docker logs doubao2api-smoke || true
+
+          if [ "$ok" != "1" ]; then
+            echo "容器未能在 25 秒内就绪"
+            exit 1
+          fi
+
+          code=$(curl -s -o /tmp/docker-models.json -w '%{http_code}' -m 5 http://127.0.0.1:18850/v1/models)
+          echo "--- /v1/models(无密钥) HTTP=$code ---"
+          cat /tmp/docker-models.json 2>/dev/null || true
+          if [ "$code" != "401" ]; then
+            echo "容器鉴权未生效：期望 401，实际 $code"
+            exit 1
+          fi
+
+          python3 - "$DATA_DIR/config.json" <<'PY'
+          import json, sys
+          cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert cfg.get("api_keys") == [], f"expected empty api_keys, got {cfg.get('api_keys')!r}"
+          print("自动初始化配置校验通过：api_keys 为空列表")
+          PY
+
+      - name: 构建并推送多架构镜像 (amd64 / arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
