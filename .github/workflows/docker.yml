@@ -9,6 +9,8 @@ on:
       - '.github/workflows/docker.yml'
       - 'Dockerfile'
       - '.dockerignore'
+      - 'docker-compose.yml'
+      - 'docker-compose.build.yml'
       - 'cmd/server/**'
       - 'internal/**'
       - 'go.mod'
@@ -29,6 +31,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: 校验 Compose 编排文件
+        env:
+          DOUBAO2API_ADMIN_TOKEN: ci-dummy-admin-token
+          PANEL_AUTH: ci:dummy-panel-auth
+        run: |
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.build.yml config -q
 
       - name: 配置 QEMU
         uses: docker/setup-qemu-action@v3
