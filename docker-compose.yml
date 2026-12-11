@@ -24,7 +24,8 @@ services:
       retries: 3
 
   panel:
-    image: python:3.12-slim
+    # 默认拉取 GitHub Packages (GHCR) 预编译多架构镜像（linux/amd64、linux/arm64）；如需本地源码构建请使用 docker-compose.build.yml
+    image: ${DOUBAO2API_PANEL_IMAGE:-ghcr.io/yyydsz/doubao2api-panel:latest}
     container_name: doubao2api-panel
     restart: unless-stopped
     depends_on:
@@ -32,7 +33,6 @@ services:
     ports:
       # 管理面板默认仅绑定宿主机回环地址（127.0.0.1），建议通过 SSH 隧道或反代访问
       - "${PANEL_BIND:-127.0.0.1}:8860:8860"
-    working_dir: /panel
     environment:
       TZ: Asia/Shanghai
       GW_BASE: http://gateway:8850
@@ -42,8 +42,4 @@ services:
       # 必须显式配置面板登录账密（格式 user:pass），拒绝使用默认弱凭据
       PANEL_AUTH: "${PANEL_AUTH:?请先设置 PANEL_AUTH 环境变量（格式 user:pass）}"
     volumes:
-      - ./manager:/panel:ro
       - ./data:/data
-    command: >
-      sh -c "pip install --no-cache-dir fastapi 'uvicorn[standard]' &&
-             uvicorn app.main:app --host 0.0.0.0 --port 8860"

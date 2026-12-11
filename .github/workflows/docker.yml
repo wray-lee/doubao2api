@@ -9,6 +9,9 @@ on:
       - '.github/workflows/docker.yml'
       - 'Dockerfile'
       - '.dockerignore'
+      - 'manager/Dockerfile'
+      - 'manager/.dockerignore'
+      - 'manager/app/**'
       - 'docker-compose.yml'
       - 'docker-compose.build.yml'
       - 'cmd/server/**'
@@ -26,8 +29,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  docker:
-    name: 构建 Docker 镜像 (amd64 / arm64)
+  gateway:
+    name: 构建网关镜像 (amd64 / arm64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,7 +57,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 生成镜像标签与 OCI 元数据
+      - name: 生成网关镜像标签与 OCI 元数据
         id: meta
         uses: docker/metadata-action@v5
         with:
@@ -67,17 +70,17 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: 构建 linux/amd64 镜像用于启动冒烟
+      - name: 构建 linux/amd64 网关镜像用于启动冒烟
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64
           load: true
           tags: doubao2api:smoke
-          cache-from: type=gha
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
+          cache-from: type=gha,scope=gateway
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=gateway' || '' }}
 
-      - name: 容器启动与 /healthz 冒烟验证
+      - name: 网关容器启动与 /healthz 冒烟验证
         run: |
           DATA_DIR="$(mktemp -d)"
           trap 'docker rm -f doubao2api-smoke >/dev/null 2>&1 || true; rm -rf "$DATA_DIR" 2>/dev/null || true' EXIT
@@ -101,7 +104,7 @@ jobs:
           docker logs doubao2api-smoke || true
 
           if [ "$ok" != "1" ]; then
-            echo "容器未能在 25 秒内就绪"
+            echo "网关容器未能在 25 秒内就绪"
             exit 1
           fi
 
@@ -120,7 +123,7 @@ jobs:
           print("自动初始化配置校验通过：api_keys 为空列表")
           PY
 
-      - name: 构建并推送多架构镜像 (amd64 / arm64)
+      - name: 构建并推送网关多架构镜像 (amd64 / arm64)
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -128,5 +131,97 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
+          cache-from: type=gha,scope=gateway
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=gateway' || '' }}
+
+  panel:
+    name: 构建面板镜像 (amd64 / arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 配置 QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: 配置 Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 生成面板镜像标签与 OCI 元数据
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}-panel
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: 构建 linux/amd64 面板镜像用于启动冒烟
+        uses: docker/build-push-action@v6
+        with:
+          context: ./manager
+          platforms: linux/amd64
+          load: true
+          tags: doubao2api-panel:smoke
+          cache-from: type=gha,scope=panel
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=panel' || '' }}
+
+      - name: 面板容器启动与 /healthz 冒烟验证
+        run: |
+          DATA_DIR="$(mktemp -d)"
+          trap 'docker rm -f doubao2api-panel-smoke >/dev/null 2>&1 || true; rm -rf "$DATA_DIR" 2>/dev/null || true' EXIT
+          docker run -d --name doubao2api-panel-smoke \
+            -p 18860:8860 \
+            -e PANEL_AUTH=admin:smoke-pass \
+            -e DB_PATH=/data/panel.db \
+            -e ACCOUNTS_FILE=/data/accounts.json \
+            -v "$DATA_DIR:/data" \
+            doubao2api-panel:smoke
+
+          ok=0
+          for i in $(seq 1 25); do
+            if curl -fsS -m 2 http://127.0.0.1:18860/healthz >/tmp/panel-health.json 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+
+          echo "--- panel healthz ---"
+          cat /tmp/panel-health.json 2>/dev/null || true
+          echo "--- panel logs ---"
+          docker logs doubao2api-panel-smoke || true
+
+          if [ "$ok" != "1" ]; then
+            echo "面板容器未能在 25 秒内就绪"
+            exit 1
+          fi
+
+          code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:18860/api/overview)
+          echo "--- /api/overview(未登录) HTTP=$code ---"
+          if [ "$code" != "401" ]; then
+            echo "面板鉴权未生效：期望 401，实际 $code"
+            exit 1
+          fi
+
+      - name: 构建并推送面板多架构镜像 (amd64 / arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./manager
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=panel
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=panel' || '' }}
