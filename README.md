@@ -209,7 +209,7 @@ docker compose -f docker-compose.build.yml up -d --build
 > - 网关镜像：`ghcr.io/yyydsz/doubao2api:latest`（可通过 `DOUBAO2API_IMAGE` 覆盖）
 > - 面板镜像：`ghcr.io/yyydsz/doubao2api-panel:latest`（可通过 `DOUBAO2API_PANEL_IMAGE` 覆盖）
 >
-> 推送 `main` 分支或 `v` 开头的版本标签（如 `v0.1.0`）时会自动触发构建与推送；使用默认 `docker-compose.yml` 时无需克隆源码即可直接拉取镜像启动。
+> 推送 `main` 分支或 `v` 开头的版本标签（如 `v0.1.0`）时会自动触发构建与推送；使用默认 `docker-compose.yml` 时无需克隆源码即可直接拉取镜像启动（如 Fork 仓库首次发布后匿名拉取返回 401/403，请在 GitHub Packages 设置中将两个包设为 Public，或改用 `docker-compose.build.yml` 本地构建）。
 
 > [!IMPORTANT]
 > 如需将网关监听暴露到宿主机非回环网卡，请先在面板创建业务密钥后再设置 `GATEWAY_BIND=0.0.0.0`（管理面板建议保持 `127.0.0.1` 并通过 SSH 隧道或反向代理访问）。

@@ -1,11 +1,13 @@
 # 多阶段构建：最终镜像仅包含单个静态 Go 网关二进制 + 根证书
-FROM golang:1.22-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.22-alpine AS builder
+ARG TARGETOS
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod ./
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY config.example.json ./
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/doubao2api ./cmd/server
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/doubao2api ./cmd/server
 # 生成容器自动初始化模板：保留完整模型与上游配置，但清空 api_keys 避免对外暴露固定示例密钥
 RUN printf '%s\n' \
       'package main' \

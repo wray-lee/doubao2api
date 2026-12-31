@@ -32,6 +32,7 @@ jobs:
   gateway:
     name: 构建网关镜像 (amd64 / arm64)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -136,6 +137,7 @@ jobs:
   panel:
     name: 构建面板镜像 (amd64 / arm64)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -229,6 +231,7 @@ jobs:
     needs: [gateway, panel]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -258,6 +261,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
 
       - name: 生成面板发布标签
         id: panel_meta
@@ -269,6 +273,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
 
       - name: 空数据目录 Compose 联合冒烟验证
         env:
@@ -278,11 +283,31 @@ jobs:
           PANEL_AUTH: admin:ci-compose-pass
         run: |
           WORK_DIR="$(mktemp -d)"
+          COOKIE_JAR="$(mktemp)"
+          cleanup() {
+            rm -f "$COOKIE_JAR"
+            docker compose -f "$WORK_DIR/docker-compose.yml" down -v >/dev/null 2>&1 || true
+            rm -rf "$WORK_DIR" 2>/dev/null || sudo rm -rf "$WORK_DIR" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
           cp docker-compose.yml "$WORK_DIR/docker-compose.yml"
           mkdir -p "$WORK_DIR/data"
-          trap 'docker compose -f "$WORK_DIR/docker-compose.yml" down -v >/dev/null 2>&1 || true; sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR" 2>/dev/null || true' EXIT
 
-          docker compose -f "$WORK_DIR/docker-compose.yml" pull
+          pulled=0
+          for attempt in 1 2 3; do
+            if docker compose -f "$WORK_DIR/docker-compose.yml" pull; then
+              pulled=1
+              break
+            fi
+            echo "第 $attempt 次拉取镜像失败，等待后重试..."
+            sleep 5
+          done
+          if [ "$pulled" != "1" ]; then
+            echo "连续 3 次拉取镜像失败"
+            exit 1
+          fi
+
           docker compose -f "$WORK_DIR/docker-compose.yml" up -d
 
           for port in 8850 8860; do
@@ -302,17 +327,29 @@ jobs:
           done
 
           # 验证面板登录并与网关连通
-          COOKIE_JAR="$(mktemp)"
-          trap 'rm -f "$COOKIE_JAR"; docker compose -f "$WORK_DIR/docker-compose.yml" down -v >/dev/null 2>&1 || true; sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR" 2>/dev/null || true' EXIT
           curl -fsS -c "$COOKIE_JAR" -X POST -d "username=admin&password=ci-compose-pass" http://127.0.0.1:8860/login >/dev/null
           curl -fsS -b "$COOKIE_JAR" http://127.0.0.1:8860/api/overview >/tmp/compose-overview.json
           cat /tmp/compose-overview.json
-          python3 - "$WORK_DIR/data/config.json" <<'PY'
+          if ! python3 - "$WORK_DIR/data/config.json" /tmp/compose-overview.json <<'PY'
           import json, sys
+
           cfg = json.load(open(sys.argv[1], encoding="utf-8"))
           assert cfg.get("api_keys") == [], f"expected empty api_keys, got {cfg.get('api_keys')!r}"
-          print("Compose 空数据目录联调验证通过")
+
+          ov = json.load(open(sys.argv[2], encoding="utf-8"))
+          gw = ov.get("gateway")
+          assert isinstance(gw, dict), f"expected gateway dict in overview, got {gw!r}"
+          assert "error" not in gw, f"panel -> gateway connectivity/auth failed: {gw!r}"
+          for field in ("accounts", "healthy", "total"):
+              assert field in gw, f"missing /admin/status field {field!r} in gateway overview: {gw!r}"
+          assert isinstance(gw["accounts"], list), f"expected gateway.accounts list, got {gw['accounts']!r}"
+          assert type(gw["healthy"]) is int and type(gw["total"]) is int, f"invalid status counts: {gw!r}"
+          print("Compose 空数据目录联调验证通过（含面板与网关鉴权连通性校验）")
           PY
+          then
+            docker compose -f "$WORK_DIR/docker-compose.yml" logs || true
+            exit 1
+          fi
 
       - name: 统一推广网关与面板标签
         env:
